@@ -211,6 +211,26 @@ class ClassImageDeconvMachine():
         self.PSFServer=ClassPSFServer(self.GD)
         self.PSFServer.setDicoVariablePSF(DicoVariablePSF, NormalisePSF=True)
         self.DicoVariablePSF=DicoVariablePSF
+        self.PSFEdgeLevel = self.GivePSFEdgeLevel()
+
+    def GivePSFEdgeLevel(self):
+        """
+        The PSF of a facet can be smaller than the image. SubStep() then leaves the sidelobes outside of the PSF in
+        the residual image until the next major cycle. Their level is not known here, so estimate it by the highest
+        absolute value in the outer quarter of the facet PSFs. It is at most 0.5, so that each major cycle still
+        makes progress with a very poor PSF. Returns 0 if the PSF covers the image from any position.
+        """
+        _, _, npix_x, npix_y = self.PSFServer.ImageShape
+        npsf_x, npsf_y = self.PSFServer.NPSF
+        if npsf_x // 2 >= npix_x - 1 and npsf_y // 2 >= npix_y - 1:
+            return 0.
+        dx, dy = npsf_x // 8, npsf_y // 8
+        level = 0.
+        for PSF in self.PSFServer.CubeMeanVariablePSF[:, 0, 0]:
+            for edge in PSF[:dx], PSF[npsf_x - dx:], PSF[:, :dy], PSF[:, npsf_y - dy:]:
+                if edge.size:
+                    level = max(level, np.abs(edge).max())
+        return min(level, 0.5)
 
     def setNoiseMap(self, NoiseMap, PNRStop=10):
         """Sets the noise map. The mean dirty will be divided by the noise map before peak finding.
@@ -400,15 +420,20 @@ class ClassImageDeconvMachine():
             # Get side lobe stopping criterion
             Fluxlimit_Sidelobe = ((self.CycleFactor-1.)/4.*(1.-self.SideLobeLevel)+self.SideLobeLevel)*MaxDirty if self.CycleFactor else 0
             
+            # Below this level the peaks can be sidelobes that lie outside of the facet PSF. These have to be
+            # removed by a major cycle: cleaning them as if they were sources can diverge
+            Fluxlimit_PSFEdge = self.PSFEdgeLevel*MaxDirty
+
             mm0, mm1 = PeakMap.min(), PeakMap.max()
 
             # Choose whichever threshold is highest
-            StopFlux = max(Fluxlimit_Peak, Fluxlimit_RMS, Fluxlimit_Sidelobe, self.FluxThreshold)
+            StopFlux = max(Fluxlimit_Peak, Fluxlimit_RMS, Fluxlimit_Sidelobe, Fluxlimit_PSFEdge, self.FluxThreshold)
 
             print("    Dirty image peak flux      = %10.6f Jy [(min, max) = (%.3g, %.3g) Jy]"%(MaxDirty,mm0,mm1), file=log)
             print("      RMS-based threshold      = %10.6f Jy [rms = %.3g Jy; RMS factor %.1f]"%(Fluxlimit_RMS, RMS, self.RMSFactor), file=log)
             print("      Sidelobe-based threshold = %10.6f Jy [sidelobe  = %.3f of peak; cycle factor %.1f]"%(Fluxlimit_Sidelobe,self.SideLobeLevel,self.CycleFactor), file=log)
             print("      Peak-based threshold     = %10.6f Jy [%.3f of peak]"%(Fluxlimit_Peak,self.PeakFactor), file=log)
+            print("      PSF edge-based threshold = %10.6f Jy [%.3f of peak]"%(Fluxlimit_PSFEdge,self.PSFEdgeLevel), file=log)
             print("      Absolute threshold       = %10.6f Jy"%(self.FluxThreshold), file=log)
             print("    Stopping flux              = %10.6f Jy [%.3f of peak ]"%(StopFlux,StopFlux/MaxDirty), file=log)
 
@@ -424,6 +449,12 @@ class ClassImageDeconvMachine():
                 continue_deconvolution[pol_task_id] = False
                 # FG: since we are looping through different polarization, now cannot just return
                 continue
+
+            # The PSF of a facet can be smaller than the image. Sidelobes outside of it are not subtracted, and
+            # cleaning those as if they were sources can make the residuals grow without bound. So keep track of the
+            # lowest peak seen in this minor cycle, and stop when the peak has grown too far above it.
+            divergence_factor = self.GD["Hogbom"]["MinorDivergenceFactor"]
+            lowest_flux = np.abs(ThisFlux)
 
             #Do minor cycle deconvolution loop
             try:
@@ -503,6 +534,15 @@ class ClassImageDeconvMachine():
                         continue_deconvolution[pol_task_id] = cont and continue_deconvolution[pol_task_id]
                         # Clean threshold reached Check next polarization
                         break
+
+                    lowest_flux = min(lowest_flux, np.abs(ThisFlux))
+                    if divergence_factor and not np.abs(ThisFlux) <= divergence_factor * lowest_flux:
+                        print(ModColor.Str("    CLEANing [iter=%i] peak of %.3g Jy diverging w.r.t. floor of %.3g Jy, "
+                                           "stopping this minor cycle" % (i, ThisFlux, lowest_flux)), file=log)
+                        print(ModColor.Str("      If this keeps happening, use --Facets-PSFOversize to make the "
+                                           "facet PSFs larger, or --Deconv-CycleFactor for shallower minor cycles"), file=log)
+                        exit_msg = exit_msg + " " + "Diverging"
+                        break # continue with a new major cycle
 
                     # This is used to track Cleaning progress
                     rounded_iter_step = 1 if i < 10 else (
